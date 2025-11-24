@@ -18,6 +18,7 @@ import numpy as np
 from sklearn.exceptions import UndefinedMetricWarning
 from sklearn.utils._array_api import (
     _average,
+    _convert_to_numpy,
     _find_matching_floating_dtype,
     _median,
     get_namespace,
@@ -936,7 +937,7 @@ def median_absolute_error(
     return float(_average(output_errors, weights=multioutput, xp=xp))
 
 
-def _assemble_r2_explained_variance(
+def _assemble_fraction_of_explained_deviance(
     numerator, denominator, n_outputs, multioutput, force_finite, xp, device
 ):
     """Common part used by explained variance score and :math:`R^2` score."""
@@ -1121,7 +1122,7 @@ def explained_variance_score(
         (y_true - y_true_avg) ** 2, weights=sample_weight, axis=0, xp=xp
     )
 
-    return _assemble_r2_explained_variance(
+    return _assemble_fraction_of_explained_deviance(
         numerator=numerator,
         denominator=denominator,
         n_outputs=y_true.shape[1],
@@ -1300,7 +1301,7 @@ def r2_score(
         axis=0,
     )
 
-    return _assemble_r2_explained_variance(
+    return _assemble_fraction_of_explained_deviance(
         numerator=numerator,
         denominator=denominator,
         n_outputs=y_true.shape[1],
@@ -1803,8 +1804,13 @@ def d2_pinball_score(
     >>> grid.best_params_
     {'fit_intercept': True}
     """
-    _, y_true, y_pred, sample_weight, multioutput = _check_reg_targets(
+    xp, _, device_ = get_namespace_and_device(
         y_true, y_pred, sample_weight, multioutput
+    )
+    _, y_true, y_pred, sample_weight, multioutput = (
+        _check_reg_targets_with_floating_dtype(
+            y_true, y_pred, sample_weight, multioutput, xp=xp
+        )
     )
 
     if _num_samples(y_pred) < 2:
@@ -1821,15 +1827,21 @@ def d2_pinball_score(
     )
 
     if sample_weight is None:
-        y_quantile = np.tile(
-            np.percentile(y_true, q=alpha * 100, axis=0), (len(y_true), 1)
+        percentile = np.percentile(
+            _convert_to_numpy(y_true, xp=xp), q=alpha * 100, axis=0
         )
+        percentile = xp.asarray(percentile, device=device_)
+        y_quantile = xp.tile(percentile, (y_true.shape[0], 1))
     else:
-        y_quantile = np.tile(
+        y_quantile = xp.tile(
             _weighted_percentile(
-                y_true, sample_weight=sample_weight, percentile_rank=alpha * 100
+                y_true,
+                sample_weight=sample_weight,
+                percentile_rank=alpha * 100,
+                average=True,
+                xp=xp,
             ),
-            (len(y_true), 1),
+            (y_true.shape[0], 1),
         )
 
     denominator = mean_pinball_loss(
@@ -1840,25 +1852,15 @@ def d2_pinball_score(
         multioutput="raw_values",
     )
 
-    nonzero_numerator = numerator != 0
-    nonzero_denominator = denominator != 0
-    valid_score = nonzero_numerator & nonzero_denominator
-    output_scores = np.ones(y_true.shape[1])
-
-    output_scores[valid_score] = 1 - (numerator[valid_score] / denominator[valid_score])
-    output_scores[nonzero_numerator & ~nonzero_denominator] = 0.0
-
-    if isinstance(multioutput, str):
-        if multioutput == "raw_values":
-            # return scores individually
-            return output_scores
-        else:  # multioutput == "uniform_average"
-            # passing None as weights to np.average results in uniform mean
-            avg_weights = None
-    else:
-        avg_weights = multioutput
-
-    return float(np.average(output_scores, weights=avg_weights))
+    return _assemble_fraction_of_explained_deviance(
+        numerator=numerator,
+        denominator=denominator,
+        n_outputs=y_true.shape[1],
+        multioutput=multioutput,
+        force_finite=True,
+        xp=xp,
+        device=device_,
+    )
 
 
 @validate_params(
